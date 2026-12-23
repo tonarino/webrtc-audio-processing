@@ -212,7 +212,9 @@ impl Processor {
         F: IntoIterator<Item = Ch>,
         Ch: AsMut<[f32]>,
     {
-        let frame_ptr = as_mut_ptrs(frame, self.num_samples_per_frame());
+        // The channels must outlive the FFI call: `Ch` may own its samples.
+        let mut channels = frame.into_iter().collect::<Vec<Ch>>();
+        let frame_ptr = as_mut_ptrs(&mut channels, self.num_samples_per_frame());
         let capture_stream_config = StreamConfig::new(self.sample_rate_hz, frame_ptr.len());
 
         // If we want a custom stream_delay with Full AEC3, we need to set it before every
@@ -249,7 +251,9 @@ impl Processor {
         F: IntoIterator<Item = Ch>,
         Ch: AsMut<[f32]>,
     {
-        let frame_ptr = as_mut_ptrs(frame, self.num_samples_per_frame());
+        // The channels must outlive the FFI call: `Ch` may own its samples.
+        let mut channels = frame.into_iter().collect::<Vec<Ch>>();
+        let frame_ptr = as_mut_ptrs(&mut channels, self.num_samples_per_frame());
         let render_stream_config = StreamConfig::new(self.sample_rate_hz, frame_ptr.len());
         let code = unsafe {
             ffi::process_render_frame(*self.inner, &render_stream_config, frame_ptr.as_ptr())
@@ -274,7 +278,9 @@ impl Processor {
         F: IntoIterator<Item = Ch>,
         Ch: AsRef<[f32]>,
     {
-        let frame_ptr = as_const_ptrs(frame, self.num_samples_per_frame());
+        // The channels must outlive the FFI call: `Ch` may own its samples.
+        let channels = frame.into_iter().collect::<Vec<Ch>>();
+        let frame_ptr = as_const_ptrs(&channels, self.num_samples_per_frame());
         let render_stream_config = StreamConfig::new(self.sample_rate_hz, frame_ptr.len());
         let code = unsafe {
             ffi::analyze_render_frame(*self.inner, &render_stream_config, frame_ptr.as_ptr())
@@ -380,19 +386,19 @@ impl std::ops::Deref for AudioProcessingPtr {
 unsafe impl Sync for AudioProcessingPtr {}
 unsafe impl Send for AudioProcessingPtr {}
 
-/// Collect a non-interleaved mutable frame (iterator/vec/array/slice of vecs/arrays/slices) into
-/// a Vec of mut channel pointers suitable for passing to FFI.
+/// Collect the channels of a non-interleaved mutable frame into a Vec of mut channel pointers
+/// suitable for passing to FFI. The pointers are valid only as long as `channels` is kept alive and
+/// not accessed otherwise.
 ///
 /// # Panics
 /// Panics if the number of samples doesn't match expectation.
-fn as_mut_ptrs<F, Ch>(frame: F, num_samples: usize) -> Vec<*mut f32>
+fn as_mut_ptrs<Ch>(channels: &mut [Ch], num_samples: usize) -> Vec<*mut f32>
 where
-    F: IntoIterator<Item = Ch>,
     Ch: AsMut<[f32]>,
 {
-    frame
-        .into_iter()
-        .map(|mut channel| {
+    channels
+        .iter_mut()
+        .map(|channel| {
             let slice = channel.as_mut();
             assert_eq!(slice.len(), num_samples, "number of samples doesn't match expectation");
             slice.as_mut_ptr()
@@ -400,18 +406,17 @@ where
         .collect()
 }
 
-/// Collect a non-interleaved immutable frame (iterator/vec/array/slice of vecs/arrays/slices) into
-/// a Vec of const channel pointers suitable for passing to FFI.
+/// Collect the channels of a non-interleaved immutable frame into a Vec of const channel pointers
+/// suitable for passing to FFI. The pointers are valid only as long as `channels` is kept alive.
 ///
 /// # Panics
 /// Panics if the number of samples doesn't match expectation.
-fn as_const_ptrs<F, Ch>(frame: F, num_samples: usize) -> Vec<*const f32>
+fn as_const_ptrs<Ch>(channels: &[Ch], num_samples: usize) -> Vec<*const f32>
 where
-    F: IntoIterator<Item = Ch>,
     Ch: AsRef<[f32]>,
 {
-    frame
-        .into_iter()
+    channels
+        .iter()
         .map(|channel| {
             let slice = channel.as_ref();
             assert_eq!(slice.len(), num_samples, "number of samples doesn't match expectation");
@@ -581,6 +586,22 @@ mod tests {
 
             total_reduction / measurement_count as f32
         }
+    }
+
+    /// Channels passed by value are owned by the callee, which has to keep them alive while the
+    /// C++ code uses them. Run under Valgrind or a sanitizer to detect a use after free.
+    #[test]
+    fn test_channels_passed_by_value() {
+        let ap = Processor::new(SAMPLE_RATE_HZ).unwrap();
+        let (render_frame, capture_frame) = sample_stereo_frames(&ap);
+
+        ap.process_render_frame(render_frame.clone()).unwrap();
+        ap.analyze_render_frame(render_frame).unwrap();
+        ap.process_capture_frame(capture_frame).unwrap();
+
+        // Arrays store the samples inline.
+        const NUM_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 100;
+        ap.process_capture_frame([[0f32; NUM_SAMPLES]; 2]).unwrap();
     }
 
     /// Tests proper resource cleanup on drop
